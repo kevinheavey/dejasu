@@ -297,6 +297,12 @@ def main():
                 f"parameter {entry['parameter']} = {entry['value']} "
                 f"({len(entry['calls'])} call site(s), first at {caller['file']}:{caller['line']})"
             )
+        builds = defaultdict(list)
+        for build in report["coverage"]:
+            key = build["manifest"], build["target"], build["profile"]
+            builds[key].append(build["features"])
+        for (manifest, target, profile), features in builds.items():
+            print(f"Checked {manifest} on {target} with the {profile} profile and feature sets {', '.join(features)}")
         print(f"{len(report['findings'])} fixed parameters in {report['compiler_units']} compiler units")
     return 0
 

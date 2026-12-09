@@ -1,5 +1,6 @@
 #![feature(rustc_private)]
 
+extern crate rustc_abi;
 extern crate rustc_ast;
 extern crate rustc_driver;
 extern crate rustc_hir;
@@ -14,13 +15,15 @@ use std::io::{self, BufWriter, Write as _};
 use std::path::{Path, PathBuf};
 use std::process::{self, Command, ExitCode};
 
+use rustc_abi::FieldIdx;
 use rustc_ast::ast::{BindingMode, LitKind};
 use rustc_driver::{Callbacks, Compilation};
 use rustc_hir::def::{CtorKind, CtorOf, DefKind, Res};
 use rustc_hir::def_id::{CRATE_DEF_ID, DefId, LocalDefId};
 use rustc_hir::intravisit::{self, Visitor};
-use rustc_hir::{self as hir, Expr, ExprKind, Pat, PatKind, UnOp};
+use rustc_hir::{self as hir, BinOpKind, Expr, ExprKind, Pat, PatExprKind, PatKind, UnOp};
 use rustc_middle::middle::codegen_fn_attrs::CodegenFnAttrFlags;
+use rustc_middle::ty::adjustment::{Adjust, AutoBorrow};
 use rustc_middle::ty::{
     self, TyCtxt, TypeSuperVisitable, TypeVisitable, TypeVisitor, TypeckResults,
 };
@@ -347,6 +350,7 @@ impl Audit {
                 root: &self.root,
                 types,
                 bound,
+                refinements: Vec::new(),
                 out: &mut out,
                 error: Ok(()),
             };
@@ -362,8 +366,15 @@ struct Calls<'tcx, 'a> {
     root: &'a Path,
     types: &'tcx TypeckResults<'tcx>,
     bound: HashMap<hir::HirId, String>,
+    refinements: Vec<(Place, String)>,
     out: &'a mut BufWriter<File>,
     error: io::Result<()>,
+}
+
+#[derive(PartialEq, Eq)]
+struct Place {
+    local: hir::HirId,
+    fields: Vec<FieldIdx>,
 }
 
 impl<'tcx> Calls<'tcx, '_> {
@@ -407,41 +418,191 @@ impl<'tcx> Calls<'tcx, '_> {
         {
             return String::new();
         }
-        let value = match expr.kind {
-            ExprKind::Lit(lit) => match lit.node {
-                LitKind::Bool(value) => value.to_string(),
-                LitKind::Int(value, _) => value.get().to_string(),
-                LitKind::Byte(value) => value.to_string(),
-                LitKind::Char(value) => format!("{value:?}"),
-                LitKind::Str(value, _) => format!("{:?}", value.as_str()),
-                LitKind::ByteStr(value, _) => format!("{:?}", value.as_byte_str()),
-                _ => return String::new(),
-            },
+        self.value(expr, value_type).unwrap_or_default()
+    }
+
+    fn value(&self, expr: &Expr<'tcx>, value_type: ty::Ty<'tcx>) -> Option<String> {
+        if !self.refinements.is_empty()
+            && let Some(place) = self.place(expr)
+            && let Some((_, value)) = self.refinements.iter().rev().find(|(key, _)| *key == place)
+        {
+            return Some(value.clone());
+        }
+        match expr.kind {
+            ExprKind::Lit(lit) => self.literal(&lit.node, false, value_type),
             ExprKind::Unary(UnOp::Neg, operand) => match operand.kind {
-                ExprKind::Lit(lit) => match lit.node {
-                    LitKind::Int(value, _) if value.get() != 0 => format!("-{}", value.get()),
-                    LitKind::Int(..) => "0".into(),
-                    _ => return String::new(),
-                },
-                _ => return String::new(),
+                ExprKind::Lit(lit) => self.literal(&lit.node, true, value_type),
+                _ => None,
             },
-            ExprKind::Path(ref path) => match self.types.qpath_res(path, expr.hir_id) {
-                Res::Local(local) => return self.bound.get(&local).cloned().unwrap_or_default(),
-                Res::Def(DefKind::Ctor(CtorOf::Variant, CtorKind::Const), ctor) => {
-                    // Preserve the enum variant's identity, including aliases.
-                    return format!("={}", self.tcx.def_path_str(self.tcx.parent(ctor)));
+            ExprKind::Path(ref path) => {
+                self.path_value(self.types.qpath_res(path, expr.hir_id), value_type)
+            }
+            _ => None,
+        }
+    }
+
+    fn literal(
+        &self,
+        literal: &LitKind,
+        negated: bool,
+        value_type: ty::Ty<'tcx>,
+    ) -> Option<String> {
+        let value = match *literal {
+            LitKind::Int(value, _) if matches!(value_type.kind(), ty::Int(_) | ty::Uint(_)) => {
+                let (size, signed) = value_type.int_size_and_signed(self.tcx);
+                let bits = if negated {
+                    value.get().wrapping_neg()
+                } else {
+                    value.get()
+                };
+                if signed {
+                    size.sign_extend(bits).to_string()
+                } else {
+                    size.truncate(bits).to_string()
                 }
-                Res::Def(DefKind::Const | DefKind::AssocConst { .. }, def) => {
-                    let Some(value) = self.scalar_constant(def, value_type) else {
-                        return String::new();
-                    };
-                    value
-                }
-                _ => return String::new(),
-            },
-            _ => return String::new(),
+            }
+            _ if negated => return None,
+            LitKind::Bool(value) => value.to_string(),
+            LitKind::Byte(value) => value.to_string(),
+            LitKind::Char(value) => format!("{value:?}"),
+            LitKind::Str(value, _) => format!("{:?}", value.as_str()),
+            LitKind::ByteStr(value, _) => format!("{:?}", value.as_byte_str()),
+            _ => return None,
         };
-        format!("={value} ({value_type})")
+        Some(format!("={value} ({value_type})"))
+    }
+
+    fn path_value(&self, path: Res, value_type: ty::Ty<'tcx>) -> Option<String> {
+        match path {
+            Res::Local(local) => self.bound.get(&local).cloned(),
+            Res::Def(DefKind::Ctor(CtorOf::Variant, CtorKind::Const), ctor) => {
+                Some(format!("={}", self.tcx.def_path_str(self.tcx.parent(ctor))))
+            }
+            Res::Def(DefKind::Const | DefKind::AssocConst { .. }, def) => {
+                let value = self.scalar_constant(def, value_type)?;
+                Some(format!("={value} ({value_type})"))
+            }
+            _ => None,
+        }
+    }
+
+    fn place(&self, expr: &Expr<'tcx>) -> Option<Place> {
+        match expr.kind {
+            ExprKind::Path(ref path) => match self.types.qpath_res(path, expr.hir_id) {
+                Res::Local(local) if self.bound.contains_key(&local) => Some(Place {
+                    local,
+                    fields: Vec::new(),
+                }),
+                _ => None,
+            },
+            // Immutable owned fields remain stable throughout the branch.
+            // Reject implicit dereferences, which can reach mutable storage.
+            ExprKind::Field(base, _) if self.types.expr_adjustments(base).is_empty() => {
+                match self.types.expr_ty(base).kind() {
+                    ty::Tuple(_) => {}
+                    ty::Adt(adt, _) if adt.is_struct() => {}
+                    _ => return None,
+                }
+                let mut place = self.place(base)?;
+                place.fields.push(self.types.opt_field_index(expr.hir_id)?);
+                Some(place)
+            }
+            _ => None,
+        }
+    }
+
+    fn pattern_fact(&self, scrutinee: &Expr<'tcx>, pat: &Pat<'tcx>) -> Option<(Place, String)> {
+        let PatKind::Expr(pattern) = pat.kind else {
+            return None;
+        };
+        let value_type = self.types.expr_ty(scrutinee);
+        if self.types.pat_ty(pat) != value_type
+            || !self.types.expr_adjustments(scrutinee).is_empty()
+        {
+            return None;
+        }
+        let place = self.place(scrutinee)?;
+        let value = match pattern.kind {
+            PatExprKind::Lit { lit, negated } if primitive_equality(value_type) => {
+                self.literal(&lit.node, negated, value_type)
+            }
+            PatExprKind::Path(ref path)
+                if primitive_equality(value_type) || value_type.is_enum() =>
+            {
+                self.path_value(self.types.qpath_res(path, pattern.hir_id), value_type)
+            }
+            _ => None,
+        }?;
+        value.starts_with('=').then_some((place, value))
+    }
+
+    fn equality_fact(&self, left: &Expr<'tcx>, right: &Expr<'tcx>) -> Option<(Place, String)> {
+        let value_type = self.types.expr_ty(left);
+        if value_type != self.types.expr_ty(right)
+            || !(primitive_equality(value_type)
+                || value_type.is_enum() && value_type.is_structural_eq_shallow(self.tcx))
+            || [left, right].iter().any(|expr| {
+                self.types
+                    .expr_adjustments(expr)
+                    .iter()
+                    .any(|adjust| !matches!(adjust.kind, Adjust::Borrow(AutoBorrow::Ref(..))))
+            })
+        {
+            return None;
+        }
+        let place = self.place(left)?;
+        let value = self.value(right, value_type)?;
+        value.starts_with('=').then_some((place, value))
+    }
+
+    fn condition_facts(&mut self, condition: &Expr<'tcx>, truth: bool) {
+        let fact = match condition.kind {
+            ExprKind::DropTemps(inner) => return self.condition_facts(inner, truth),
+            ExprKind::Unary(UnOp::Not, inner) => return self.condition_facts(inner, !truth),
+            ExprKind::Binary(op, left, right)
+                if (op.node == BinOpKind::And && truth) || (op.node == BinOpKind::Or && !truth) =>
+            {
+                self.condition_facts(left, truth);
+                return self.condition_facts(right, truth);
+            }
+            ExprKind::Binary(op, left, right)
+                if (op.node == BinOpKind::Eq && truth) || (op.node == BinOpKind::Ne && !truth) =>
+            {
+                self.equality_fact(left, right)
+                    .or_else(|| self.equality_fact(right, left))
+            }
+            ExprKind::Let(let_expr) if truth => self.pattern_fact(let_expr.init, let_expr.pat),
+            ExprKind::Match(scrutinee, arms, _) => {
+                // `matches!` expands to a match returning literal booleans.
+                // A unique arm returning this outcome proves its pattern.
+                let mut matched = None;
+                for arm in arms {
+                    let ExprKind::Lit(lit) = arm.body.kind else {
+                        return;
+                    };
+                    let LitKind::Bool(value) = lit.node else {
+                        return;
+                    };
+                    if value == truth && matched.replace(arm.pat).is_some() {
+                        return;
+                    }
+                }
+                matched.and_then(|pat| self.pattern_fact(scrutinee, pat))
+            }
+            ExprKind::Path(_) | ExprKind::Field(..) if self.types.expr_ty(condition).is_bool() => {
+                self.place(condition)
+                    .map(|place| (place, format!("={truth} (bool)")))
+            }
+            _ => None,
+        };
+        self.refinements.extend(fact);
+    }
+
+    fn visit_guarded(&mut self, condition: &Expr<'tcx>, truth: bool, body: &'tcx Expr<'tcx>) {
+        let prior = self.refinements.len();
+        self.condition_facts(condition, truth);
+        self.visit_expr(body);
+        self.refinements.truncate(prior);
     }
 
     fn record_call(
@@ -457,6 +618,13 @@ impl<'tcx> Calls<'tcx, '_> {
         fields.extend(args.iter().map(String::as_str));
         self.error = row(self.out, &fields);
     }
+}
+
+fn primitive_equality(value_type: ty::Ty<'_>) -> bool {
+    matches!(
+        value_type.kind(),
+        ty::Bool | ty::Char | ty::Int(_) | ty::Uint(_)
+    )
 }
 
 impl<'tcx> Visitor<'tcx> for Calls<'tcx, '_> {
@@ -475,6 +643,37 @@ impl<'tcx> Visitor<'tcx> for Calls<'tcx, '_> {
             return;
         }
         match expr.kind {
+            ExprKind::If(condition, yes, no) => {
+                self.visit_expr(condition);
+                self.visit_guarded(condition, true, yes);
+                if let Some(no) = no {
+                    self.visit_guarded(condition, false, no);
+                }
+                return;
+            }
+            ExprKind::Binary(op, left, right)
+                if matches!(op.node, BinOpKind::And | BinOpKind::Or) =>
+            {
+                self.visit_expr(left);
+                self.visit_guarded(left, op.node == BinOpKind::And, right);
+                return;
+            }
+            ExprKind::Match(scrutinee, arms, _) => {
+                self.visit_expr(scrutinee);
+                for arm in arms {
+                    self.visit_pat(arm.pat);
+                    let prior = self.refinements.len();
+                    self.refinements
+                        .extend(self.pattern_fact(scrutinee, arm.pat));
+                    if let Some(guard) = arm.guard {
+                        self.visit_expr(guard);
+                        self.condition_facts(guard, true);
+                    }
+                    self.visit_expr(arm.body);
+                    self.refinements.truncate(prior);
+                }
+                return;
+            }
             ExprKind::Call(callee, args) if matches!(callee.kind, ExprKind::Path(_)) => {
                 if let Some(def) = self.callee(callee) {
                     self.record_call(def, expr, args.iter());

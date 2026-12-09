@@ -16,13 +16,18 @@ python3 /path/to/dejasu/dejasu.py --manifest-path /path/to/workspace/Cargo.toml
 python3 /path/to/dejasu/dejasu.py --manifest-path /path/to/workspace/Cargo.toml --json > fixed-parameters.json
 ```
 
-From the target workspace root, omit `--manifest-path`. The default audit
-checks libraries, binaries, tests, examples, and benches on the host with
-default, all, and no default features. Repeat `--target`, `--feature-profile`,
-or `--build-profile` to select a build matrix. Dejasu combines the call sites
-from all selected builds. `--extra-manifest PATH` adds another Cargo workspace.
-Cargo builds into a temporary directory. The JSON report includes the build
-matrix and every observed call site for each finding.
+From the target workspace root, omit `--manifest-path`. By default, Dejasu
+explicitly selects the host compilation target. It checks libraries,
+binaries, tests, examples, and benches with default, all, and no default
+features. Use `--target TRIPLE` to check a different compilation target with
+its installed Rust libraries and build prerequisites.
+
+Repeat `--target` to combine call evidence across the named targets in one
+report. The host is included when named explicitly. Repeat `--feature-profile`
+or `--build-profile` to add configurations. Findings describe the completed
+build matrix, which both output formats report. JSON gives every observed call
+site for each finding. `--extra-manifest PATH` adds another Cargo workspace.
+Cargo builds into a temporary directory.
 
 ## External APIs
 
@@ -42,10 +47,15 @@ cross-crate `pub` functions remain eligible.
 
 Findings describe the compiled workspace and the selected build matrix.
 Dejasu recognizes literals, unit enum variants, and scalar named constants
-evaluated by rustc. Conflicting or unproven values suppress a finding. Trait
-methods and functions used as values are also excluded. The analysis skips
-doctests and does not infer values from runtime control flow or enumerate
-every Cargo feature combination. Review findings before changing signatures.
+evaluated by rustc. It also uses exact facts from enclosing branches, such as
+`if n == 8`, `matches!(mode, Mode::Fast)`, and single-value match arms. This
+works for immutable bindings and their directly owned fields. Comparisons use
+built-in scalar equality or compiler-marked structural equality for enums.
+
+Conflicting or unproven values suppress a finding. Dejasu limits branch facts
+to the code guarded by the condition. Trait methods and functions used as
+values are also excluded. The audit skips doctests and checks the selected
+Cargo feature combinations. Review findings before changing signatures.
 
 ## Tests
 

@@ -18,6 +18,13 @@ def write(root, name, text):
     path.write_text(text, encoding="utf-8")
 
 
+def audit_fixture(root, *args):
+    cargo = subprocess.check_output(["rustup", "which", "cargo"], cwd=ROOT, text=True).strip()
+    subprocess.run([cargo, "generate-lockfile", "--offline"], cwd=root, check=True)
+    command = [sys.executable, str(AUDIT), "--offline", "--json", *args]
+    return json.loads(subprocess.check_output(command, text=True, cwd=root))
+
+
 class CompilerAudit(unittest.TestCase):
     def test_resolves_calls_and_combines_builds(self):
         with tempfile.TemporaryDirectory(prefix="dejasu-fixture-") as directory:
@@ -63,6 +70,9 @@ pub fn forwarded_from_unused(flag: bool) { black_box(flag); }
 pub extern "C" fn ffi(flag: bool) { black_box(flag); }
 pub fn reexported(flag: bool) { black_box(flag); }
 pub fn feature_export(flag: bool) { black_box(flag); }
+#[derive(Clone, Copy, PartialEq)]
+pub enum Encoding { Packed, Plain }
+pub fn guarded_encoding(encoding: Encoding) { black_box(encoding); }
 pub fn recurse(step: usize, enabled: bool) {
     if step > 0 { recurse(step - 1, enabled); }
     black_box(enabled);
@@ -164,16 +174,16 @@ fn main() {
     app::Wrapper { field: api::FieldType }.field.field_method(false);
     app::items().next().unwrap().item_method(false);
     app::Wrapper { field: api::FieldType }.type_from_trait().trait_item_method(false);
+    let encoding = std::hint::black_box(api::Encoding::Plain);
+    if encoding == api::Encoding::Packed { api::guarded_encoding(encoding); }
+    api::guarded_encoding(api::Encoding::Packed);
     report!();
 }
 
 #[test]
 fn test_varies() { api::test_varies(false); }
 """)
-            cargo = subprocess.check_output(["rustup", "which", "cargo"], cwd=ROOT, text=True).strip()
-            subprocess.run([cargo, "generate-lockfile", "--offline"], cwd=root, check=True)
-            command = [sys.executable, str(AUDIT), "--offline", "--json"]
-            report = json.loads(subprocess.check_output(command, text=True, cwd=root))
+            report = audit_fixture(root)
         self.assertEqual({row["features"] for row in report["coverage"]}, {"default", "all", "no-default"})
         self.assertEqual(report["external_api"], ["app"])
         api = {
@@ -187,6 +197,7 @@ fn test_varies() { api::test_varies(false); }
             ("recurse", "enabled"): "true (bool)",
             ("parse", "trim"): "false (bool)",
             ("macro_only", "flag"): "false (bool)",
+            ("guarded_encoding", "encoding"): "api::Encoding::Packed",
         })
         app = {
             (row["function"].split("::")[-1], row["parameter"]): row["value"]
@@ -197,6 +208,78 @@ fn test_varies() { api::test_varies(false); }
             ("parse", "trim"): "true (bool)",
             ("binary_only", "flag"): "true (bool)",
             ("facade_helper", "flag"): "false (bool)",
+        })
+
+    def test_proves_values_only_within_guarded_paths(self):
+        with tempfile.TemporaryDirectory(prefix="dejasu-guards-") as directory:
+            root = Path(directory)
+            write(root, "Cargo.toml", '[package]\nname = "guards"\nversion = "0.1.0"\nedition = "2024"\n')
+            write(root, "src/main.rs", """
+use std::hint::black_box;
+
+#[derive(Clone, Copy, PartialEq)]
+enum Mode { Fast, Slow }
+struct Options { output: (Mode, bool) }
+enum Misleading { Fast, Slow }
+impl PartialEq for Misleading {
+    fn eq(&self, _: &Self) -> bool { true }
+}
+
+fn equality(value: i32) { black_box(value); }
+fn otherwise(value: i32) { black_box(value); }
+fn rhs(value: i32) -> bool { black_box(value) != 0 }
+fn matched(value: i32) { black_box(value); }
+fn by_bool(value: bool) { black_box(value); }
+fn enum_pattern(value: Mode) { black_box(value); }
+fn enum_matches(value: Mode) { black_box(value); }
+fn enum_field(value: Mode) { black_box(value); }
+fn either(value: i32) { black_box(value); }
+fn after_guard(value: i32) { black_box(value); }
+fn changed(value: i32) { black_box(value); }
+fn custom(value: Misleading) { black_box(value); }
+fn through_reference(value: Mode) { black_box(value); }
+fn shadowed(value: i32) { black_box(value); }
+
+fn guarded(n: i32, flag: bool, mode: Mode, opts: Options, borrowed: &Options, odd: Misleading) {
+    const LIMIT: i32 = 2 * 4;
+    if flag && n == LIMIT {
+        let copy = n;
+        equality(copy);
+        by_bool(flag);
+    }
+    if n != -3 {} else { otherwise(n); }
+    if n == 8 && rhs(n) {}
+    match n { -128 => matched(n), _ => {} }
+    if let Mode::Fast = mode { enum_pattern(mode); }
+    if matches!(mode, Mode::Fast) { enum_matches(mode); }
+    if opts.output.1 && opts.output.0 == Mode::Fast { enum_field(opts.output.0); }
+    if n == 8 || flag { either(n); }
+    if n == 8 { after_guard(n); }
+    after_guard(n);
+    let mut mutable = n;
+    if mutable == 8 { mutable += 1; changed(mutable); }
+    if odd == Misleading::Fast { custom(odd); }
+    if borrowed.output.0 == Mode::Fast { through_reference(borrowed.output.0); }
+    if n == 8 { let n = black_box(3); shadowed(n); }
+}
+
+fn main() {
+    guarded(black_box(7), black_box(false), black_box(Mode::Slow),
+        Options { output: black_box((Mode::Slow, false)) },
+        &Options { output: black_box((Mode::Slow, false)) }, black_box(Misleading::Slow));
+}
+""")
+            report = audit_fixture(root, "--feature-profile", "default")
+        findings = {(row["function"], row["parameter"]): row["value"] for row in report["findings"]}
+        self.assertEqual(findings, {
+            ("equality", "value"): "8 (i32)",
+            ("otherwise", "value"): "-3 (i32)",
+            ("rhs", "value"): "8 (i32)",
+            ("matched", "value"): "-128 (i32)",
+            ("by_bool", "value"): "true (bool)",
+            ("enum_pattern", "value"): "Mode::Fast",
+            ("enum_matches", "value"): "Mode::Fast",
+            ("enum_field", "value"): "Mode::Fast",
         })
 
 
