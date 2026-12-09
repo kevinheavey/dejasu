@@ -1,33 +1,58 @@
 # dejasu
 
-Flags de facto constants in Rust code. Dejasu finds function parameters that
-receive the same value at every observed call site in a Cargo workspace. It
-uses rustc to resolve functions and methods across crates and follows values
-forwarded through immutable locals and other parameters.
+Dejasu finds Rust function parameters with one or two proven values across
+the observed call sites in a Cargo workspace. It uses rustc to resolve
+functions and methods across crates and follows values forwarded through
+immutable locals and other parameters.
 
 ## Run an audit
 
-Use Python 3.9 or newer and rustup. The compiler driver uses the Rust version
-and `rustc-dev` component specified in `rust-toolchain.toml`. The workspace
-being audited needs a current `Cargo.lock` and its usual build prerequisites.
+Build Dejasu with rustup and the toolchain in `rust-toolchain.toml`, which
+includes `rustc-dev`. The executable bundles its compiler wrapper and uses
+the Rust toolchain it was built with. The workspace being audited needs a
+current `Cargo.lock` and its usual build prerequisites.
+
+From the Dejasu checkout, install the command with Cargo.
 
 ```sh
-python3 /path/to/dejasu/dejasu.py --manifest-path /path/to/workspace/Cargo.toml
-python3 /path/to/dejasu/dejasu.py --manifest-path /path/to/workspace/Cargo.toml --json > fixed-parameters.json
+cargo install --path . --locked
+```
+
+```sh
+dejasu --manifest-path /path/to/workspace/Cargo.toml
+dejasu --manifest-path /path/to/workspace/Cargo.toml --json > parameters.json
 ```
 
 From the target workspace root, omit `--manifest-path`. By default, Dejasu
-explicitly selects the host compilation target. It checks libraries,
-binaries, tests, examples, and benches with default, all, and no default
-features. Use `--target TRIPLE` to check a different compilation target with
-its installed Rust libraries and build prerequisites.
+uses Cargo's default target selection on the host. Use `--tests` to check
+Cargo test targets or `--all-targets` to include libraries, binaries, tests,
+examples, and benches. Dejasu checks default, all, and no default features.
+Use `--target TRIPLE` to check a different compilation target with its
+installed Rust libraries and build prerequisites.
 
 Repeat `--target` to combine call evidence across the named targets in one
 report. The host is included when named explicitly. Repeat `--feature-profile`
 or `--build-profile` to add configurations. Findings describe the completed
-build matrix, which both output formats report. JSON gives every observed call
-site for each finding. `--extra-manifest PATH` adds another Cargo workspace.
-Cargo builds into a temporary directory.
+build matrix, which both output formats report. `--extra-manifest PATH` adds
+another Cargo workspace. Cargo uses a shared temporary target directory for
+the audit.
+
+## Specialization candidates
+
+Every observed call must have a single proven argument in its build. JSON
+findings give a `value` for a single-value parameter and a `values` list for
+a two-value parameter. Two-value findings also show the value at each call.
+A source location can appear more than once when the audit observes different
+values there.
+
+The report marks parameters whose declared types support stable Rust const
+generics. These types are integers, `bool`, and `char`, including aliases
+for those types. JSON includes `const_generic_eligible` in each finding.
+Review call sites and any argument side effects before changing a signature.
+
+The report finds correlated parameter pairs when both parameters take two
+values and every observed call uses one of the same two combinations. JSON
+includes the combinations and their call evidence in `correlated_parameters`.
 
 ## External APIs
 
@@ -47,18 +72,34 @@ cross-crate `pub` functions remain eligible.
 
 Findings describe the compiled workspace and the selected build matrix.
 Dejasu recognizes literals, unit enum variants, and scalar named constants
-evaluated by rustc. It also uses exact facts from enclosing branches, such as
-`if n == 8`, `matches!(mode, Mode::Fast)`, and single-value match arms. This
-works for immutable bindings and their directly owned fields. Comparisons use
-built-in scalar equality or compiler-marked structural equality for enums.
+evaluated by rustc. It evaluates built-in integer arithmetic, bit operations,
+and integer casts on known operands. It can also determine the result of an
+`if` or `match` expression when all branches that produce a value agree.
 
-Conflicting or unproven values suppress a finding. Dejasu limits branch facts
-to the code guarded by the condition. Trait methods and functions used as
-values are also excluded. The audit skips doctests and checks the selected
-Cargo feature combinations. Review findings before changing signatures.
+Dejasu also follows facts through the compiler's control-flow representation
+(MIR). It can propagate exact values and relationships through assignments,
+matching and non-matching branches, assertions, simple loops, and labeled
+exits. It can combine integer bounds with known bits. It follows fields,
+tuples, array elements, and shared borrows of tracked scalars when their storage
+is understood. Floating-point literals and named constants are reported by
+their exact bits.
+
+Call-site facts can carry integer expressions, integer const arguments, and
+constant return summaries across function boundaries. They can also resolve
+an immutable local function pointer whose uses are all calls to that function.
+Known array lengths, concrete `size_of` calls, and simple inline constant
+expressions contribute direct evidence.
+
+Unproven values suppress a finding. Values must agree within a compiled call
+site, and at most two distinct values can appear across all calls. Arithmetic
+that may overflow or panic stays unknown. MIR analysis uses a bounded path
+budget and discards its proof if it cannot cover the body. Escaping callbacks, dynamic
+trait dispatch, and mutable aliases are handled conservatively. The audit skips
+doctests and checks the selected Cargo feature combinations. Review findings
+before changing signatures and preserve any side effects in the arguments.
 
 ## Tests
 
 ```sh
-python3 -m unittest discover -s tests
+cargo test --locked
 ```
