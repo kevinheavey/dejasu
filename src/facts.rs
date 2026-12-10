@@ -21,11 +21,13 @@ struct Declaration {
 struct CallRecord {
     callee: String,
     site: Site,
+    const_evaluated: bool,
     arguments: Vec<String>,
 }
 
 struct Call {
     site: Site,
+    const_evaluated: bool,
     arguments: Vec<Argument>,
 }
 
@@ -117,10 +119,16 @@ impl Facts {
                     value.clone(),
                 ));
             }
-            ("call", [callee, file, line, column, arguments @ ..]) => {
+            ("call", [callee, file, line, column, context, arguments @ ..]) => {
+                let const_evaluated = match context.as_str() {
+                    "0" => false,
+                    "1" => true,
+                    _ => bail!("invalid evaluation context {context:?}"),
+                };
                 self.calls.insert(CallRecord {
                     callee: callee.clone(),
                     site: site(file, line, column)?,
+                    const_evaluated,
                     arguments: arguments.to_vec(),
                 });
             }
@@ -188,6 +196,7 @@ impl Facts {
                 .collect::<Result<_>>()?;
             calls[index].push(Call {
                 site: raw.site,
+                const_evaluated: raw.const_evaluated,
                 arguments,
             });
         }
@@ -257,7 +266,7 @@ impl Facts {
         let mut declarations: Vec<_> = self.declarations.into_iter().enumerate().collect();
         declarations.sort_by(|(_, a), (_, b)| a.function.cmp(&b.function));
         for (index, declaration) in declarations {
-            if declaration.blocked || calls[index].is_empty() {
+            if declaration.blocked || calls[index].iter().all(|call| call.const_evaluated) {
                 continue;
             }
             let calls = &calls[index];
@@ -279,8 +288,12 @@ impl Facts {
                             .into_iter()
                             .collect(),
                     },
-                    Proof::Pair { values, evidence } => {
-                        let observations = Observations::Pair {
+                    Proof::Multiple { values, evidence } => {
+                        if !declaration.const_parameters[position] {
+                            continue;
+                        }
+                        let two_values = values.len() == 2;
+                        let observations = Observations::Multiple {
                             values,
                             calls: calls
                                 .iter()
@@ -293,7 +306,9 @@ impl Facts {
                                 .into_iter()
                                 .collect(),
                         };
-                        varying.push((name, evidence));
+                        if two_values {
+                            varying.push((name, evidence));
+                        }
                         observations
                     }
                 };
@@ -421,8 +436,8 @@ struct ArgumentSite {
 
 enum Proof {
     Single(Rc<str>),
-    Pair {
-        values: [Rc<str>; 2],
+    Multiple {
+        values: Vec<Rc<str>>,
         evidence: Vec<Rc<str>>,
     },
 }
@@ -531,7 +546,7 @@ impl Solver {
             return Some(Proof::Single(value.clone()));
         }
         // A varying upstream parameter cannot prove an exact value at a
-        // forwarding call site, even if its callers pass two known values.
+        // forwarding call site, even if all of its own callers pass constants.
         let mut distinct = BTreeSet::new();
         let mut evidence = Vec::with_capacity(calls.len());
         for call in calls {
@@ -539,19 +554,14 @@ impl Solver {
                 return None;
             };
             distinct.insert(value.clone());
-            if distinct.len() > 2 {
-                return None;
-            }
             evidence.push(value);
         }
-        let mut distinct = distinct.into_iter();
-        let first = distinct.next()?;
-        Some(match distinct.next() {
-            Some(second) => Proof::Pair {
-                values: [first, second],
-                evidence,
-            },
-            None => Proof::Single(first),
+        if distinct.len() <= 1 {
+            return distinct.pop_first().map(Proof::Single);
+        }
+        Some(Proof::Multiple {
+            values: distinct.into_iter().collect(),
+            evidence,
         })
     }
 }

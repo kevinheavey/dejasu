@@ -111,7 +111,7 @@ fn features(report: &Value) -> BTreeSet<&str> {
 }
 
 #[test]
-fn reports_two_values_when_each_call_has_exact_evidence() {
+fn reports_multiple_values_for_const_generic_types_when_every_call_is_proven() {
     let directory = fixture("candidates");
     let report = audit(&directory, &[]);
     let rows: BTreeMap<_, _> = array(&report["findings"])
@@ -125,15 +125,38 @@ fn reports_two_values_when_each_call_has_exact_evidence() {
         BTreeMap::from([
             ("width", true),
             ("cfg_width", true),
-            ("mode", false),
             ("single", true),
             ("single_mode", false),
-            ("forward", true)
+            ("one_string", false),
+            ("three", true),
+            ("four", true),
+            ("set_enabled", true),
+            ("forward", true),
+            ("mixed_context", true),
+            ("called_from_const_fn", true),
         ]),
     );
     assert_eq!(rows["width"]["values"], json!(["16 (u32)", "8 (u32)"]));
-    assert_eq!(rows["mode"]["values"], json!(["Mode::Fast", "Mode::Slow"]));
+    assert_eq!(
+        rows["three"]["values"],
+        json!(["16 (u32)", "32 (u32)", "8 (u32)"])
+    );
+    assert_eq!(
+        rows["four"]["values"],
+        json!(["'a' (char)", "'b' (char)", "'c' (char)", "'d' (char)"])
+    );
+    assert_eq!(
+        rows["set_enabled"]["values"],
+        json!(["false (bool)", "true (bool)"])
+    );
     assert_eq!(rows["single"]["value"], "'x' (char)");
+    assert_eq!(rows["single_mode"]["value"], "Mode::Fast");
+    assert_eq!(rows["one_string"]["value"], "\"fixed\" (&str)");
+    assert_eq!(
+        rows["mixed_context"]["values"],
+        json!(["10 (u32)", "6 (u32)"])
+    );
+    assert_eq!(rows["called_from_const_fn"]["value"], "7 (u32)");
     let cfg_calls = array(&rows["cfg_width"]["calls"]);
     assert_eq!(
         cfg_calls
@@ -169,7 +192,8 @@ fn reports_two_values_when_each_call_has_exact_evidence() {
         .unwrap();
     assert!(cfg_line.contains("const-generic type"));
     assert!(!text_report.contains(" in builds "));
-    assert!(text_report.contains("2 single-value and 4 two-value parameters"));
+    assert!(text_report.contains("three parameter value in {16 (u32), 32 (u32), 8 (u32)}"));
+    assert!(text_report.contains("4 single-value and 7 multi-value parameters"));
 }
 
 #[test]
@@ -205,6 +229,10 @@ fn correlates_proven_arguments_from_the_same_call() {
     let directory = fixture("correlations");
     let args = ["--feature-profile", "default"];
     let report = audit(&directory, &args);
+    assert_eq!(
+        parameters(&report, None).get(&("mixed", "width")),
+        Some(&json!(["16 (u32)", "8 (u32)"]))
+    );
     let pairs = array(&report["correlated_parameters"]);
     assert_eq!(pairs.len(), 1);
     assert_eq!(pairs[0]["function"], "paired");

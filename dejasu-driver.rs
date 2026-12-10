@@ -413,6 +413,10 @@ impl Audit {
                 flow: FLOW_FACTS.lock().expect("MIR facts lock").remove(&owner),
                 pointers: LocalPointers::collect(tcx, types, body),
                 owner,
+                const_evaluated: matches!(
+                    tcx.hir_body_const_context(owner),
+                    Some(hir::ConstContext::Const { .. } | hir::ConstContext::Static(_))
+                ),
                 out: &mut out,
                 error: Ok(()),
             };
@@ -439,6 +443,7 @@ struct Calls<'tcx, 'a> {
     flow: Option<dejasu_flow::Facts>,
     pointers: LocalPointers<'tcx>,
     owner: LocalDefId,
+    const_evaluated: bool,
     out: &'a mut BufWriter<File>,
     error: io::Result<()>,
 }
@@ -737,6 +742,7 @@ impl<'tcx> Calls<'tcx, '_> {
                     flow: None,
                     pointers: LocalPointers::default(),
                     owner,
+                    const_evaluated: true,
                     out: self.out,
                     error: Ok(()),
                 };
@@ -1205,7 +1211,14 @@ impl<'tcx> Calls<'tcx, '_> {
             }
         }
         let callee = id(self.tcx, callee);
-        let mut fields = vec!["call", &callee, &file, &line, &column];
+        let mut fields = vec![
+            "call",
+            &callee,
+            &file,
+            &line,
+            &column,
+            if self.const_evaluated { "1" } else { "0" },
+        ];
         fields.extend(args.iter().map(String::as_str));
         self.error = row(self.out, &fields);
     }

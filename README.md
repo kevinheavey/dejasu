@@ -1,6 +1,6 @@
 # dejasu
 
-Dejasu finds Rust function parameters with one or two proven values across
+Dejasu finds Rust function parameters whose values are proven across
 the observed call sites in a Cargo workspace. It uses rustc to resolve
 functions and methods across crates and follows values forwarded through
 immutable locals and other parameters.
@@ -39,20 +39,24 @@ the audit.
 
 ## Specialization candidates
 
-Every observed call must have a single proven argument in its build. JSON
-findings give a `value` for a single-value parameter and a `values` list for
-a two-value parameter. Two-value findings also show the value at each call.
-A source location can appear more than once when the audit observes different
-values there.
+Every observed call must have a single proven argument in its build.
+Dejasu skips functions whose observed calls are all in const-evaluated
+contexts, such as const and static initializers and inline const blocks.
+A call in an ordinary `const fn` body can still run at runtime.
+Dejasu reports a parameter with one proven value regardless of its type.
+It reports a parameter with multiple proven values when its declared type
+supports stable Rust const generics. These types are integers, `bool`, and
+`char`, including aliases for those types.
 
-The report marks parameters whose declared types support stable Rust const
-generics. These types are integers, `bool`, and `char`, including aliases
-for those types. JSON includes `const_generic_eligible` in each finding.
-Review call sites and any argument side effects before changing a signature.
+JSON findings give a `value` for a single-value parameter and a `values` list
+with call evidence for a multi-value parameter. A source location can appear
+more than once when the audit observes different values there. JSON includes
+`const_generic_eligible` in each finding.
 
-The report finds correlated parameter pairs when both parameters take two
-values and every observed call uses one of the same two combinations. JSON
-includes the combinations and their call evidence in `correlated_parameters`.
+The report finds correlated const-generic parameter pairs when both take
+two values and every observed call uses one of the same two combinations.
+JSON includes the combinations and their call evidence in
+`correlated_parameters`.
 
 ## External APIs
 
@@ -91,12 +95,12 @@ Known array lengths, concrete `size_of` calls, and simple inline constant
 expressions contribute direct evidence.
 
 Unproven values suppress a finding. Values must agree within a compiled call
-site, and at most two distinct values can appear across all calls. Arithmetic
-that may overflow or panic stays unknown. MIR analysis uses a bounded path
-budget and discards its proof if it cannot cover the body. Escaping callbacks, dynamic
-trait dispatch, and mutable aliases are handled conservatively. The audit skips
-doctests and checks the selected Cargo feature combinations. Review findings
-before changing signatures and preserve any side effects in the arguments.
+site. Arithmetic that may overflow or panic stays unknown. MIR analysis uses
+a bounded path budget and discards its proof if it cannot cover the body.
+Escaping callbacks, dynamic trait dispatch, and mutable aliases are handled
+conservatively. The audit skips doctests and checks the selected Cargo feature
+combinations. Review findings before changing signatures and preserve any
+side effects in the arguments.
 
 ## Tests
 

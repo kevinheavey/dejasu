@@ -42,8 +42,8 @@ pub(crate) enum Observations {
         value: Rc<str>,
         calls: Vec<Site>,
     },
-    Pair {
-        values: [Rc<str>; 2],
+    Multiple {
+        values: Vec<Rc<str>>,
         calls: Vec<ValuedCall>,
     },
 }
@@ -94,14 +94,14 @@ impl Report {
                     fixed_count += 1;
                     (format!("= {value}"), calls.len(), &calls[0])
                 }
-                Observations::Pair { values, calls } => {
+                Observations::Multiple { values, calls } => {
                     let count = calls
                         .iter()
                         .map(|call| &call.site)
                         .collect::<BTreeSet<_>>()
                         .len();
                     (
-                        format!("in {{{}, {}}}", values[0], values[1]),
+                        format!("in {{{}}}", values.join(", ")),
                         count,
                         &calls[0].site,
                     )
@@ -158,10 +158,10 @@ impl Report {
                 first.target_selection
             )?;
         }
-        let pair_count = self.findings.len() - fixed_count;
+        let multiple_count = self.findings.len() - fixed_count;
         writeln!(
             out,
-            "{fixed_count} single-value and {pair_count} two-value parameters in {} compiler units",
+            "{fixed_count} single-value and {multiple_count} multi-value parameters in {} compiler units",
             self.compiler_units
         )?;
         if !self.correlated_parameters.is_empty() {
