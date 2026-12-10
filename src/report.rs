@@ -67,6 +67,44 @@ pub(crate) struct Correlation {
     pub(crate) calls: Vec<PairedCall>,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, Serialize)]
+pub(crate) enum ReturnKind {
+    Option,
+    Result,
+}
+
+impl ReturnKind {
+    fn name(self) -> &'static str {
+        match self {
+            Self::Option => "Option",
+            Self::Result => "Result",
+        }
+    }
+
+    pub(crate) fn success_variant(self) -> &'static str {
+        match self {
+            Self::Option => "Some",
+            Self::Result => "Ok",
+        }
+    }
+}
+
+#[derive(Serialize)]
+pub(crate) struct UnwrappedReturn {
+    #[serde(flatten)]
+    pub(crate) function: Function,
+    pub(crate) return_type: ReturnKind,
+    pub(crate) calls: Vec<Site>,
+}
+
+#[derive(Serialize)]
+pub(crate) struct SuccessfulReturn {
+    #[serde(flatten)]
+    pub(crate) function: Function,
+    pub(crate) return_type: ReturnKind,
+    pub(crate) variant: &'static str,
+}
+
 #[derive(Serialize)]
 pub(crate) struct Coverage {
     pub(crate) manifest: PathBuf,
@@ -83,6 +121,8 @@ pub(crate) struct Report {
     pub(crate) compiler_units: usize,
     pub(crate) findings: Vec<Finding>,
     pub(crate) correlated_parameters: Vec<Correlation>,
+    pub(crate) always_unwrapped_returns: Vec<UnwrappedReturn>,
+    pub(crate) always_successful_returns: Vec<SuccessfulReturn>,
 }
 
 impl Report {
@@ -135,6 +175,32 @@ impl Report {
                 out,
                 "{}:{}:{}: {} parameters ({left}, {right}) vary together as ({first_left}, {first_right}) or ({second_left}, {second_right})",
                 site.file, site.line, site.column, function.function
+            )?;
+        }
+        for entry in &self.always_unwrapped_returns {
+            let function = &entry.function;
+            let site = &function.site;
+            let first = &entry.calls[0];
+            writeln!(
+                out,
+                "{}:{}:{}: {} returns {} that every observed caller unwraps or expects ({} call site(s), first at {}:{})",
+                site.file,
+                site.line,
+                site.column,
+                function.function,
+                entry.return_type.name(),
+                entry.calls.len(),
+                first.file,
+                first.line,
+            )?;
+        }
+        for entry in &self.always_successful_returns {
+            let function = &entry.function;
+            let site = &function.site;
+            writeln!(
+                out,
+                "{}:{}:{}: {} always returns {} on normal return paths",
+                site.file, site.line, site.column, function.function, entry.variant,
             )?;
         }
         for builds in self.coverage.chunk_by(|a, b| {

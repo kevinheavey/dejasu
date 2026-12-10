@@ -10,6 +10,7 @@ pub fn by_pointer(flag: bool) { black_box(flag); }
 pub fn varies(flag: bool) { black_box(flag); }
 pub fn test_varies(flag: bool) { black_box(flag); }
 pub fn no_default_varies(flag: bool) { black_box(flag); }
+pub fn checked_width(width: usize) -> Option<usize> { Some(width) }
 pub fn macro_only(flag: bool) { black_box(flag); }
 pub fn forwarded(flag: bool) { black_box(flag); }
 pub fn invoked_through_unused_wrapper(flag: bool) { forwarded_from_unused(flag); }

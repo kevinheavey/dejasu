@@ -126,9 +126,8 @@ impl Callbacks for Audit {
         tcx: TyCtxt<'_>,
     ) -> Compilation {
         if let Err(error) = self.collect(tcx) {
-            tcx.dcx().fatal(format!(
-                "could not write fixed parameter audit facts: {error}"
-            ));
+            tcx.dcx()
+                .fatal(format!("could not write Dejasu audit facts: {error}"));
         }
         Compilation::Continue
     }
@@ -165,6 +164,40 @@ fn id(tcx: TyCtxt<'_>, def: DefId) -> String {
 
 fn function(tcx: TyCtxt<'_>, def: DefId) -> bool {
     matches!(tcx.def_kind(def), DefKind::Fn | DefKind::AssocFn)
+}
+
+#[derive(Clone, Copy)]
+enum ReturnKind {
+    Option,
+    Result,
+}
+
+impl ReturnKind {
+    fn of(tcx: TyCtxt<'_>, ty: ty::Ty<'_>) -> Option<Self> {
+        let adt = ty.ty_adt_def()?;
+        let items = tcx.lang_items();
+        if Some(adt.did()) == items.option_type() {
+            Some(Self::Option)
+        } else if tcx.is_diagnostic_item(rustc_span::sym::Result, adt.did()) {
+            Some(Self::Result)
+        } else {
+            None
+        }
+    }
+
+    fn success(self, tcx: TyCtxt<'_>) -> Option<DefId> {
+        match self {
+            Self::Option => tcx.lang_items().option_some_variant(),
+            Self::Result => tcx.lang_items().result_ok_variant(),
+        }
+    }
+
+    fn name(self) -> &'static str {
+        match self {
+            Self::Option => "Option",
+            Self::Result => "Result",
+        }
+    }
 }
 
 fn trait_function(tcx: TyCtxt<'_>, def: DefId) -> bool {
@@ -360,6 +393,7 @@ impl Audit {
             let def = owner.to_def_id();
             let body = tcx.hir_body_owned_by(owner);
             let types = tcx.typeck_body(body.id());
+            let flow = FLOW_FACTS.lock().expect("MIR facts lock").remove(&owner);
             let mut bound = HashMap::new();
             if function(tcx, def) {
                 let caller = id(tcx, def);
@@ -389,6 +423,19 @@ impl Audit {
                     &display,
                     if implicit { "1" } else { "0" },
                     &const_parameters,
+                    ReturnKind::of(
+                        tcx,
+                        tcx.fn_sig(def)
+                            .instantiate_identity()
+                            .skip_binder()
+                            .output(),
+                    )
+                    .map_or("", ReturnKind::name),
+                    if flow.as_ref().is_some_and(|facts| facts.success.is_some()) {
+                        "1"
+                    } else {
+                        "0"
+                    },
                 ];
                 let names: Vec<_> = body
                     .params
@@ -403,6 +450,11 @@ impl Audit {
                     .collect();
                 fields.extend(names.iter().map(String::as_str));
                 row(&mut out, &fields)?;
+                if let Some(sources) = flow.as_ref().and_then(|facts| facts.success.as_ref()) {
+                    for source in sources {
+                        row(&mut out, &["return-source", &caller, &id(tcx, *source)])?;
+                    }
+                }
             }
             let mut visitor = Calls {
                 tcx,
@@ -410,7 +462,7 @@ impl Audit {
                 types,
                 bound,
                 refinements: Vec::new(),
-                flow: FLOW_FACTS.lock().expect("MIR facts lock").remove(&owner),
+                flow,
                 pointers: LocalPointers::collect(tcx, types, body),
                 owner,
                 const_evaluated: matches!(
@@ -632,6 +684,91 @@ impl<'tcx> Calls<'tcx, '_> {
             return None;
         };
         function(self.tcx, def).then_some(def)
+    }
+
+    fn unwrap_input(&self, expr: &'tcx Expr<'tcx>) -> Option<&'tcx Expr<'tcx>> {
+        let (method, input) = match expr.kind {
+            ExprKind::MethodCall(_, input, _, _) => {
+                (self.types.type_dependent_def_id(expr.hir_id)?, input)
+            }
+            ExprKind::Call(method, args) => (self.callee(method)?, args.first()?),
+            ExprKind::DropTemps(inner) | ExprKind::Ret(Some(inner)) => {
+                return self.unwrap_input(inner);
+            }
+            _ => return None,
+        };
+        if !matches!(self.tcx.item_name(method).as_str(), "unwrap" | "expect")
+            || trait_function(self.tcx, method)
+        {
+            return None;
+        }
+        let implementation = self.tcx.impl_of_assoc(method)?;
+        let self_ty = self
+            .tcx
+            .type_of(implementation)
+            .instantiate_identity()
+            .skip_norm_wip();
+        ReturnKind::of(self.tcx, self_ty).map(|_| input)
+    }
+
+    fn unwrap_after_let(&self, local: &hir::LetStmt<'tcx>) -> bool {
+        let Some((bound, _)) = binding(local.pat) else {
+            return false;
+        };
+        let hir::Node::Stmt(statement) = self.tcx.parent_hir_node(local.hir_id) else {
+            return false;
+        };
+        let hir::Node::Block(block) = self.tcx.parent_hir_node(statement.hir_id) else {
+            return false;
+        };
+        let Some(index) = block
+            .stmts
+            .iter()
+            .position(|stmt| stmt.hir_id == statement.hir_id)
+        else {
+            return false;
+        };
+        // The next expression executes unconditionally after the initializer.
+        let next = match block.stmts.get(index + 1).map(|stmt| stmt.kind) {
+            Some(StmtKind::Expr(expr) | StmtKind::Semi(expr)) => Some(expr),
+            Some(StmtKind::Let(local)) => local.init,
+            Some(StmtKind::Item(_)) => None,
+            None => block.expr,
+        };
+        next.and_then(|expr| self.unwrap_input(expr))
+            .is_some_and(|input| {
+                matches!(input.kind, ExprKind::Path(ref path)
+                if self.types.qpath_res(path, input.hir_id) == Res::Local(bound))
+            })
+    }
+
+    fn always_unwrapped(&self, expr: &Expr<'tcx>) -> bool {
+        if ReturnKind::of(self.tcx, self.types.expr_ty(expr)).is_none() {
+            return false;
+        }
+        let mut child = expr.hir_id;
+        for (parent, node) in self.tcx.hir_parent_iter(child) {
+            match node {
+                hir::Node::Block(block) if block.expr.is_some_and(|tail| tail.hir_id == child) => {}
+                hir::Node::Expr(outer) => match outer.kind {
+                    ExprKind::Block(block, _) if block.hir_id == child => {}
+                    ExprKind::DropTemps(inner) if inner.hir_id == child => {}
+                    _ => {
+                        return self
+                            .unwrap_input(outer)
+                            .is_some_and(|input| input.hir_id == child);
+                    }
+                },
+                hir::Node::LetStmt(local)
+                    if local.init.is_some_and(|init| init.hir_id == child) =>
+                {
+                    return self.unwrap_after_let(local);
+                }
+                _ => return false,
+            }
+            child = parent;
+        }
+        false
     }
 
     fn scalar_constant(&self, def: DefId, value_type: ty::Ty<'tcx>) -> Option<String> {
@@ -1218,6 +1355,11 @@ impl<'tcx> Calls<'tcx, '_> {
             &line,
             &column,
             if self.const_evaluated { "1" } else { "0" },
+            if self.always_unwrapped(expr) {
+                "1"
+            } else {
+                "0"
+            },
         ];
         fields.extend(args.iter().map(String::as_str));
         self.error = row(self.out, &fields);

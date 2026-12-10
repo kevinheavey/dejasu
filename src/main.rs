@@ -11,7 +11,9 @@ use anyhow::Result;
 use clap::{Parser, ValueEnum};
 
 #[derive(Parser)]
-#[command(about = "Report Rust function parameters with proven values at every observed call site")]
+#[command(
+    about = "Find Rust parameters with proven values and Option or Result returns that may be simplified"
+)]
 struct Args {
     /// Cargo manifest to audit
     #[arg(long, default_value = "Cargo.toml")]

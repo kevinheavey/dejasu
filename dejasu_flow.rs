@@ -13,7 +13,7 @@ use rustc_middle::ty::consts::ConstExt;
 use rustc_middle::ty::{self, Ty, TyCtxt};
 use rustc_span::Span;
 
-use super::Integer;
+use super::{Integer, ReturnKind, function, trait_function};
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 enum Value<'tcx> {
@@ -23,6 +23,7 @@ enum Value<'tcx> {
     Reference(Rc<Self>),
     Fields(Option<VariantIdx>, Rc<Vec<Self>>),
     Function(DefId),
+    ReturnSource(DefId),
     Discriminant(Rc<Self>, Ty<'tcx>),
     Binary(BinOp, Ty<'tcx>, Rc<(Self, Self)>),
 }
@@ -30,6 +31,7 @@ enum Value<'tcx> {
 #[derive(Clone, Debug, Default, PartialEq, Eq, Hash)]
 struct Constraint<'tcx> {
     value: Option<Value<'tcx>>,
+    return_source: Option<DefId>,
     min: Option<Integer>,
     max: Option<Integer>,
     mask: u128,
@@ -46,6 +48,7 @@ struct State<'tcx> {
 pub(super) struct Facts {
     pub(super) calls: HashMap<(DefId, Span), Vec<Option<String>>>,
     pub(super) returned: Option<String>,
+    pub(super) success: Option<HashSet<DefId>>,
 }
 
 struct Analysis<'tcx, 'a> {
@@ -98,6 +101,12 @@ impl<'tcx> Analysis<'tcx, '_> {
         let mut visited = HashSet::new();
         let mut result = Facts::default();
         let mut returns = None;
+        let return_ty = self.body.return_ty();
+        let success_variant = ReturnKind::of(self.tcx, return_ty)
+            .and_then(|kind| kind.success(self.tcx))
+            .zip(return_ty.ty_adt_def())
+            .map(|(variant, adt)| adt.variant_index_with_id(variant));
+        let mut success = success_variant.map(|_| HashSet::new());
         while let Some((bb, mut state)) = todo.pop_front() {
             if !visited.insert((bb, state.clone())) {
                 continue;
@@ -139,11 +148,23 @@ impl<'tcx> Analysis<'tcx, '_> {
                     todo.push_back((*real_target, state));
                 }
                 TerminatorKind::Return => {
-                    let value = self.render(
-                        &state,
-                        self.read(&state, mir::Place::return_place()),
-                        self.body.return_ty(),
-                    );
+                    let returned = self.read(&state, mir::Place::return_place());
+                    if let Some(sources) = &mut success {
+                        match self.resolve(&state, &returned) {
+                            Value::Fields(variant, _) if variant == success_variant => {}
+                            Value::Symbol(local)
+                                if let Some(source) =
+                                    state.constraints[local.as_usize()].return_source =>
+                            {
+                                sources.insert(source);
+                            }
+                            Value::ReturnSource(source) => {
+                                sources.insert(source);
+                            }
+                            _ => success = None,
+                        }
+                    }
+                    let value = self.render(&state, returned, return_ty);
                     if let Some(previous) = &mut returns {
                         if *previous != value {
                             *previous = None;
@@ -233,13 +254,25 @@ impl<'tcx> Analysis<'tcx, '_> {
                     }
                     if let Some(target) = target {
                         self.write(&mut state, *destination, Value::Unknown);
+                        if let Some(def) = callee
+                            && let Some(local) = destination.as_local()
+                            && !self.taken.contains(&local)
+                            && ReturnKind::of(self.tcx, self.body.local_decls[local].ty).is_some()
+                            && function(self.tcx, def)
+                            && !trait_function(self.tcx, def)
+                        {
+                            state.constraints[local.as_usize()].return_source = Some(def);
+                        }
                         todo.push_back((*target, state));
                     }
                 }
                 _ => todo.extend(term.successors().map(|next| (next, state.clone()))),
             }
         }
-        result.returned = returns.flatten();
+        if let Some(returned) = returns {
+            result.returned = returned;
+            result.success = success;
+        }
         Some(result)
     }
 
@@ -342,12 +375,11 @@ impl<'tcx> Analysis<'tcx, '_> {
 
     fn forget(&self, state: &mut State<'tcx>, local: Local) {
         state.locals[local.as_usize()] = Value::Unknown;
+        let source = state.constraints[local.as_usize()].return_source;
         // Reusing the local as a new symbol must also forget references to
         // its old value in copies, predicates, and symbolic equalities.
         for value in &mut state.locals {
-            if mentions(value, local) {
-                *value = Value::Unknown;
-            }
+            forget_value(value, local, source);
         }
         for facts in &mut state.constraints {
             if facts
@@ -784,6 +816,24 @@ fn mentions(value: &Value<'_>, local: Local) -> bool {
         Value::Fields(_, values) => values.iter().any(|value| mentions(value, local)),
         Value::Reference(value) | Value::Discriminant(value, _) => mentions(value, local),
         _ => false,
+    }
+}
+
+fn forget_value(value: &mut Value<'_>, local: Local, source: Option<DefId>) {
+    if !mentions(value, local) {
+        return;
+    }
+    if let Value::Fields(_, fields) = value {
+        // Losing a field's value leaves the enum variant intact.
+        for field in Rc::make_mut(fields) {
+            forget_value(field, local, source);
+        }
+    } else if matches!(value, Value::Symbol(_))
+        && let Some(source) = source
+    {
+        *value = Value::ReturnSource(source);
+    } else {
+        *value = Value::Unknown;
     }
 }
 

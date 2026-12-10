@@ -261,6 +261,18 @@ fn resolves_calls_and_combines_builds() {
         BTreeSet::from(["default", "all", "no-default"])
     );
     assert_eq!(report["external_api"], json!(["app"]));
+    for key in ["always_unwrapped_returns", "always_successful_returns"] {
+        assert!(
+            !array(&report[key])
+                .iter()
+                .any(|row| row["function"] == "returned")
+        );
+        assert!(
+            array(&report[key])
+                .iter()
+                .any(|row| { row["package"] == "api" && row["function"] == "checked_width" })
+        );
+    }
     assert_eq!(
         parameters(&report, Some("api")),
         BTreeMap::from([
@@ -294,6 +306,55 @@ fn resolves_calls_and_combines_builds() {
             (("facade_helper", "flag"), json!("false (bool)")),
         ])
     );
+}
+
+#[test]
+fn reports_caller_unwrapping_and_proven_return_variants_independently() {
+    let directory = fixture("returns");
+    let report = audit(&directory, &[]);
+    let unwrapped = array(&report["always_unwrapped_returns"]);
+    assert_eq!(
+        unwrapped
+            .iter()
+            .map(|row| (
+                text(&row["function"]),
+                text(&row["return_type"]),
+                array(&row["calls"]).len()
+            ))
+            .collect::<BTreeSet<_>>(),
+        BTreeSet::from([
+            ("feature_return", "Option", 1),
+            ("forwarded", "Result", 1),
+            ("maybe_option", "Option", 2),
+            ("maybe_result", "Result", 1),
+        ]),
+    );
+    let successful = array(&report["always_successful_returns"]);
+    assert_eq!(
+        successful
+            .iter()
+            .map(|row| (
+                text(&row["function"]),
+                text(&row["return_type"]),
+                text(&row["variant"])
+            ))
+            .collect::<BTreeSet<_>>(),
+        BTreeSet::from([
+            ("carried", "Option", "Some"),
+            ("computed_payload", "Result", "Ok"),
+            ("forwarded", "Result", "Ok"),
+        ]),
+    );
+    let output = run(&directory, &["--feature-profile", "default"]);
+    assert!(
+        output
+            .contains("maybe_result returns Result that every observed caller unwraps or expects")
+    );
+    assert!(output.contains("forwarded always returns Ok on normal return paths"));
+    assert!(
+        output.contains("feature_use returns Option that every observed caller unwraps or expects")
+    );
+    assert!(output.contains("feature_return always returns Some on normal return paths"));
 }
 
 #[test]

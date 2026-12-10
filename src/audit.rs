@@ -364,5 +364,7 @@ pub(crate) fn audit(args: &Args) -> Result<Report> {
         compiler_units: facts.compiler_units,
         findings: facts.findings,
         correlated_parameters: facts.correlated_parameters,
+        always_unwrapped_returns: facts.always_unwrapped_returns,
+        always_successful_returns: facts.always_successful_returns,
     })
 }

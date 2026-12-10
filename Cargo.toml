@@ -3,7 +3,7 @@ name = "dejasu"
 version = "0.1.0"
 edition = "2024"
 license = "MIT"
-description = "Find Rust function parameters with proven values at their call sites"
+description = "Find Rust parameters with proven values and Option or Result returns that may be simplified"
 
 [dependencies]
 anyhow = "1"

@@ -1,9 +1,9 @@
 # dejasu
 
 Dejasu finds Rust function parameters whose values are proven across
-the observed call sites in a Cargo workspace. It uses rustc to resolve
-functions and methods across crates and follows values forwarded through
-immutable locals and other parameters.
+the observed call sites in a Cargo workspace. It also finds `Option` and
+`Result` returns that callers always unwrap or that can only return the
+success variant. It uses rustc to resolve functions and methods across crates.
 
 ## Run an audit
 
@@ -20,7 +20,7 @@ cargo install --path . --locked
 
 ```sh
 dejasu --manifest-path /path/to/workspace/Cargo.toml
-dejasu --manifest-path /path/to/workspace/Cargo.toml --json > parameters.json
+dejasu --manifest-path /path/to/workspace/Cargo.toml --json > findings.json
 ```
 
 From the target workspace root, omit `--manifest-path`. By default, Dejasu
@@ -57,6 +57,23 @@ The report finds correlated const-generic parameter pairs when both take
 two values and every observed call uses one of the same two combinations.
 JSON includes the combinations and their call evidence in
 `correlated_parameters`.
+
+## Return checks
+
+- `always_unwrapped_returns` lists functions with at least one observed call
+  where every caller immediately consumes the return with the standard
+  `.unwrap()` or `.expect()`. The check also recognizes a simple immutable
+  binding unwrapped by the next expression. Calls that propagate an error with
+  `?`, handle the variants, or use a fallback prevent this finding.
+- `always_successful_returns` lists functions proved to return `Some` or `Ok`
+  on every normal return path. Dejasu checks the outer variant even when the
+  payload is dynamic, and follows calls to other proved workspace functions.
+  An unknown path or a possible `None` or `Err` prevents this finding. A
+  function may still panic or diverge.
+
+The checks run by default and report independently. Both use the selected
+build matrix and skip declared external APIs and functions whose references
+escape to potentially unknown callers.
 
 ## External APIs
 

@@ -17,6 +17,7 @@ fn main() {
     emit(0x8);
     api::offset(7);
     let step = std::env::args().len();
+    std::hint::black_box(api::checked_width(step).unwrap());
     api::recurse(step, true);
     api::dynamic(step > 0);
     api::dynamic(false);

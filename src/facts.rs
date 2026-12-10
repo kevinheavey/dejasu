@@ -8,13 +8,18 @@ use std::rc::Rc;
 use anyhow::{Context, Result, bail, ensure};
 
 use crate::integer::Operation;
-use crate::report::{Correlation, Finding, Function, Observations, PairedCall, Site, ValuedCall};
+use crate::report::{
+    Correlation, Finding, Function, Observations, PairedCall, ReturnKind, Site, SuccessfulReturn,
+    UnwrappedReturn, ValuedCall,
+};
 
 struct Declaration {
     function: Function,
     parameters: Vec<String>,
     const_parameters: Vec<bool>,
     blocked: bool,
+    return_kind: Option<ReturnKind>,
+    success: bool,
 }
 
 #[derive(PartialEq, Eq, PartialOrd, Ord)]
@@ -22,12 +27,14 @@ struct CallRecord {
     callee: String,
     site: Site,
     const_evaluated: bool,
+    unwrapped: bool,
     arguments: Vec<String>,
 }
 
 struct Call {
     site: Site,
     const_evaluated: bool,
+    unwrapped: bool,
     arguments: Vec<Argument>,
 }
 
@@ -39,6 +46,7 @@ pub(crate) struct Facts {
     escapes: HashSet<String>,
     calls: BTreeSet<CallRecord>,
     returns: HashSet<(String, String)>,
+    return_sources: HashSet<(String, String)>,
     generics: HashSet<(String, usize, String)>,
     units: usize,
 }
@@ -47,6 +55,8 @@ pub(crate) struct Findings {
     pub(crate) compiler_units: usize,
     pub(crate) findings: Vec<Finding>,
     pub(crate) correlated_parameters: Vec<Correlation>,
+    pub(crate) always_unwrapped_returns: Vec<UnwrappedReturn>,
+    pub(crate) always_successful_returns: Vec<SuccessfulReturn>,
 }
 
 impl Facts {
@@ -96,6 +106,8 @@ impl Facts {
                     function,
                     implicit,
                     types,
+                    return_kind,
+                    success,
                     parameters @ ..,
                 ],
             ) => {
@@ -104,13 +116,33 @@ impl Facts {
                     site: site(file, line, column)?,
                     function: function.clone(),
                 };
-                self.declare(identity, function, parameters, *implicit == "1", types);
+                let return_kind = match return_kind.as_str() {
+                    "Option" => Some(ReturnKind::Option),
+                    "Result" => Some(ReturnKind::Result),
+                    "" => None,
+                    _ => bail!("invalid return type {return_kind:?}"),
+                };
+                self.declare(
+                    identity,
+                    Declaration {
+                        function,
+                        parameters: parameters.to_vec(),
+                        const_parameters: types.bytes().map(|flag| flag == b'1').collect(),
+                        blocked: *implicit == "1",
+                        return_kind,
+                        success: *success == "1",
+                    },
+                );
             }
             ("escape" | "external", [identity]) => {
                 self.escapes.insert(identity.clone());
             }
             ("return", [identity, value]) => {
                 self.returns.insert((identity.clone(), value.clone()));
+            }
+            ("return-source", [identity, source]) => {
+                self.return_sources
+                    .insert((identity.clone(), source.clone()));
             }
             ("generic", [identity, index, value]) => {
                 self.generics.insert((
@@ -119,7 +151,18 @@ impl Facts {
                     value.clone(),
                 ));
             }
-            ("call", [callee, file, line, column, context, arguments @ ..]) => {
+            (
+                "call",
+                [
+                    callee,
+                    file,
+                    line,
+                    column,
+                    context,
+                    unwrapped,
+                    arguments @ ..,
+                ],
+            ) => {
                 let const_evaluated = match context.as_str() {
                     "0" => false,
                     "1" => true,
@@ -129,6 +172,7 @@ impl Facts {
                     callee: callee.clone(),
                     site: site(file, line, column)?,
                     const_evaluated,
+                    unwrapped: *unwrapped == "1",
                     arguments: arguments.to_vec(),
                 });
             }
@@ -137,33 +181,30 @@ impl Facts {
         Ok(())
     }
 
-    fn declare(
-        &mut self,
-        identity: &str,
-        function: Function,
-        parameters: &[String],
-        blocked: bool,
-        types: &str,
-    ) {
-        let index = match self.functions.entry(function.clone()) {
+    fn declare(&mut self, identity: &str, declaration: Declaration) {
+        let index = match self.functions.entry(declaration.function.clone()) {
             Entry::Occupied(entry) => {
                 let index = *entry.get();
                 let previous = &mut self.declarations[index];
-                previous.blocked |= blocked || previous.parameters != parameters;
-                for (eligible, flag) in previous.const_parameters.iter_mut().zip(types.bytes()) {
-                    *eligible &= flag == b'1';
+                previous.blocked |=
+                    declaration.blocked || previous.parameters != declaration.parameters;
+                previous.success &= declaration.success;
+                if previous.return_kind != declaration.return_kind {
+                    previous.return_kind = None;
+                }
+                for (eligible, flag) in previous
+                    .const_parameters
+                    .iter_mut()
+                    .zip(declaration.const_parameters)
+                {
+                    *eligible &= flag;
                 }
                 index
             }
             Entry::Vacant(entry) => {
                 let index = self.declarations.len();
                 entry.insert(index);
-                self.declarations.push(Declaration {
-                    function,
-                    parameters: parameters.to_vec(),
-                    const_parameters: types.bytes().map(|flag| flag == b'1').collect(),
-                    blocked,
-                });
+                self.declarations.push(declaration);
                 index
             }
         };
@@ -197,6 +238,7 @@ impl Facts {
             calls[index].push(Call {
                 site: raw.site,
                 const_evaluated: raw.const_evaluated,
+                unwrapped: raw.unwrapped,
                 arguments,
             });
         }
@@ -205,6 +247,49 @@ impl Facts {
 
     fn index(&self, identity: &str) -> Option<usize> {
         self.identities.get(identity).copied().flatten()
+    }
+
+    fn successful_returns(&self) -> Vec<bool> {
+        let mut eligible: Vec<_> = self
+            .declarations
+            .iter()
+            .map(|def| def.success && def.return_kind.is_some())
+            .collect();
+        let mut dependencies = vec![HashSet::new(); eligible.len()];
+        for (identity, source) in &self.return_sources {
+            if let Some(index) = self.index(identity) {
+                if let Some(source) = self.index(source) {
+                    dependencies[index].insert(source);
+                } else {
+                    eligible[index] = false;
+                }
+            }
+        }
+        let mut dependents = vec![Vec::new(); eligible.len()];
+        let mut remaining = vec![0; eligible.len()];
+        let mut ready = VecDeque::new();
+        for (index, sources) in dependencies.into_iter().enumerate() {
+            if eligible[index] {
+                remaining[index] = sources.len();
+                for source in sources {
+                    dependents[source].push(index);
+                }
+                if remaining[index] == 0 {
+                    ready.push_back(index);
+                }
+            }
+        }
+        let mut proven = vec![false; eligible.len()];
+        while let Some(index) = ready.pop_front() {
+            proven[index] = true;
+            for &dependent in &dependents[index] {
+                remaining[dependent] -= 1;
+                if remaining[dependent] == 0 {
+                    ready.push_back(dependent);
+                }
+            }
+        }
+        proven
     }
 
     fn argument(&self, text: &str) -> Result<Argument> {
@@ -258,18 +343,40 @@ impl Facts {
         }
         let calls = self.resolve_calls()?;
         let solver = Solver::solve(&self, &calls);
+        let successful_returns = self.successful_returns();
         let mut report = Findings {
             compiler_units: self.units,
             findings: Vec::new(),
             correlated_parameters: Vec::new(),
+            always_unwrapped_returns: Vec::new(),
+            always_successful_returns: Vec::new(),
         };
         let mut declarations: Vec<_> = self.declarations.into_iter().enumerate().collect();
         declarations.sort_by(|(_, a), (_, b)| a.function.cmp(&b.function));
         for (index, declaration) in declarations {
-            if declaration.blocked || calls[index].iter().all(|call| call.const_evaluated) {
+            if declaration.blocked {
                 continue;
             }
             let calls = &calls[index];
+            if let Some(return_type) = declaration.return_kind {
+                if !calls.is_empty() && calls.iter().all(|call| call.unwrapped) {
+                    report.always_unwrapped_returns.push(UnwrappedReturn {
+                        function: declaration.function.clone(),
+                        return_type,
+                        calls: call_sites(calls),
+                    });
+                }
+                if successful_returns[index] {
+                    report.always_successful_returns.push(SuccessfulReturn {
+                        function: declaration.function.clone(),
+                        return_type,
+                        variant: return_type.success_variant(),
+                    });
+                }
+            }
+            if calls.iter().all(|call| call.const_evaluated) {
+                continue;
+            }
             let mut varying = Vec::new();
             for (position, name) in declaration.parameters.iter().enumerate() {
                 if name.is_empty() || name == "self" {
@@ -281,12 +388,7 @@ impl Facts {
                 let observations = match proof {
                     Proof::Single(value) => Observations::Single {
                         value,
-                        calls: calls
-                            .iter()
-                            .map(|call| call.site.clone())
-                            .collect::<BTreeSet<_>>()
-                            .into_iter()
-                            .collect(),
+                        calls: call_sites(calls),
                     },
                     Proof::Multiple { values, evidence } => {
                         if !declaration.const_parameters[position] {
@@ -336,6 +438,15 @@ impl Facts {
         }
         Ok(report)
     }
+}
+
+fn call_sites(calls: &[Call]) -> Vec<Site> {
+    calls
+        .iter()
+        .map(|call| call.site.clone())
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .collect()
 }
 
 fn site(file: &str, line: &str, column: &str) -> Result<Site> {
